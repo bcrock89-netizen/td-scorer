@@ -4,9 +4,12 @@ on:
   schedule:
     # GitHub cron runs on UTC. Times below are Eastern Standard Time
     # (Nov-Mar); during daylight time (Sep-early Nov) each runs an hour later
-    # in Eastern. GitHub can also start scheduled runs 10-60 min late.
-    - cron: "0 20 * * 2"   # Tuesday 3:00 PM ET  (after Monday night's game is in the data)
-    - cron: "0 3 * * 6"    # Friday 10:00 PM ET  (Saturday 03:00 UTC; picks up final injury designations)
+    # in Eastern. GitHub can start scheduled runs hours late or drop them
+    # entirely under load (Tue 2026-12-01 never fired); top-of-the-hour slots
+    # are the most congested, so these sit at :17. If a run is missed, use the
+    # "Run workflow" button.
+    - cron: "17 20 * * 2"  # Tuesday 3:17 PM ET  (after Monday night's game is in the data)
+    - cron: "17 3 * * 6"   # Friday 10:17 PM ET  (Saturday 03:17 UTC; picks up final injury designations)
   workflow_dispatch:       # "Run workflow" button on the Actions tab
     inputs:
       pull_odds:
