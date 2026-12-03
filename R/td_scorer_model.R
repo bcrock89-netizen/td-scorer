@@ -43,6 +43,9 @@
 #    used as the fallback when no line exists.
 # 4. Opponent red-zone TD rate allowed: TD drives / red-zone trips allowed,
 #    season-to-date, shrunk toward the league rate (15 pseudo-trips).
+# 5. Defense vs position (shown on the board; not in TD% or the composite,
+#    see DVP_EXP): TDs the opponent has allowed to this position / the xTD
+#    of the looks it allowed them, shrunk and relative to league average.
 #
 # Composite score (0-100) = 35% high-leverage xTD/game percentile
 #                         + 25% red-zone share percentile
@@ -84,6 +87,15 @@ RECENT_WEEKS   <- 5     # "last 4-5 weeks": 5 calendar weeks, so 4 games with a 
 RECENT_WEIGHT  <- 0.6   # blend: 60% recent window, 40% season-to-date
 MIN_GAMES      <- 2     # season-to-date games needed to be scored at all
 OPP_SHRINK_K   <- 15    # pseudo-trips of league-average RZ TD rate added to each defense
+DVP_SHRINK_K   <- 10    # pseudo-xTD of league-average scoring added to each defense-position
+# How hard defense-vs-position moves lambda: lambda x dvp_ratio^DVP_EXP.
+# 0 = shown on the board but not used in TD%. Backtest 2024-26 (Dec 2026):
+# no opponent adjustment at all = Brier skill 6.79%; current opp RZ rate =
+# 6.81%; adding DvP at exponents 0.15-1 and shrinkage 3-50 = 6.79-6.81%
+# (1.0 with light shrinkage hurt: 6.4%). Once a player's own looks and the
+# team total are known, who the defense is barely moves TD odds, so DvP
+# stays informational. TD_DVP_EXP overrides it for testing.
+DVP_EXP        <- as.numeric(Sys.getenv("TD_DVP_EXP", "0"))
 W_HL <- 0.35; W_SHARE <- 0.25; W_ENV <- 0.25; W_OPP <- 0.15
 POSITIONS <- c("QB", "RB", "WR", "TE")
 
@@ -116,6 +128,22 @@ pbp <- open_dataset(pbp_files) |>
 
 schedules <- read_parquet(file.path(RAW_DIR, "schedules", "schedules.parquet")) |>
   filter(game_type == "REG")
+
+# Player positions, for defense-vs-position. players.parquet (nflreadr::
+# load_players(), every player ever) covers past seasons; the current
+# rosters file fills in anyone it's missing. FB counts as RB. A player with
+# no known position just gets no defense-vs-position adjustment.
+norm_pos <- function(p) if_else(p == "FB", "RB", p)
+player_pos <- bind_rows(
+  if (file.exists(file.path(RAW_DIR, "rosters", "players.parquet")))
+    read_parquet(file.path(RAW_DIR, "rosters", "players.parquet")) |> select(gsis_id, position),
+  read_parquet(file.path(RAW_DIR, "rosters", "rosters.parquet")) |> select(gsis_id, position)
+) |>
+  filter(!is.na(gsis_id), !is.na(position)) |>
+  mutate(dvp_pos = norm_pos(position)) |>
+  filter(dvp_pos %in% POSITIONS) |>
+  distinct(gsis_id, .keep_all = TRUE) |>
+  select(gsis_id, dvp_pos)
 
 # One row per offensive opportunity (carry or target). Penalty-nullified
 # plays are play_type "no_play" and drop out here; kneels, sacks and
@@ -257,6 +285,29 @@ project_week <- function(target_season, target_week, slate_players) {
         (opp_rz_trips_allowed + OPP_SHRINK_K)
     )
 
+  # Defense vs position: TDs each defense has allowed to each position,
+  # divided by the xTD those same carries/targets would normally produce
+  # (so a defense that simply faced lots of red-zone volume isn't flagged).
+  # Each defense-position gets DVP_SHRINK_K pseudo-xTD at the league's
+  # actual/expected ratio for that position this season, then it's
+  # expressed relative to that league ratio: 1.0 = average, 1.3 = gives up
+  # 30% more TDs to the position than the looks would predict.
+  dvp_plays <- prior |> inner_join(player_pos, by = "gsis_id")
+  dvp_league <- dvp_plays |>
+    group_by(dvp_pos) |>
+    summarise(lg_ratio = sum(scored) / sum(xtd), .groups = "drop")
+  dvp <- dvp_plays |>
+    group_by(opponent = defteam, dvp_pos) |>
+    summarise(dvp_tds_allowed = sum(scored), dvp_xtd_allowed = sum(xtd), .groups = "drop") |>
+    left_join(dvp_league, by = "dvp_pos") |>
+    mutate(dvp_ratio = ((dvp_tds_allowed + DVP_SHRINK_K * lg_ratio) /
+                          (dvp_xtd_allowed + DVP_SHRINK_K)) / lg_ratio) |>
+    group_by(dvp_pos) |>
+    # 1 = toughest defense vs this position, 32 = most generous
+    mutate(dvp_rank = rank(dvp_ratio, ties.method = "min")) |>
+    ungroup() |>
+    select(opponent, dvp_pos, dvp_ratio, dvp_rank, dvp_tds_allowed, dvp_xtd_allowed)
+
   slate <- implied_totals |>
     filter(season == target_season, week == target_week) |>
     select(team, opponent, home, gameday, gametime, game_played, implied_total) |>
@@ -278,6 +329,12 @@ project_week <- function(target_season, target_week, slate_players) {
     inner_join(season_stats, by = "gsis_id") |>
     left_join(recent_stats, by = "gsis_id") |>
     filter(games_szn >= MIN_GAMES) |>
+    left_join(player_pos, by = "gsis_id") |>
+    left_join(dvp, by = c("opponent", "dvp_pos")) |>
+    mutate(
+      dvp_ratio = coalesce(dvp_ratio, 1),
+      dvp_mult  = dvp_ratio^DVP_EXP
+    ) |>
     mutate(
       hl_xtd_pg = blend(hl_xtd_pg_l5, hl_xtd_pg_szn),
       rz_share  = blend(rz_share_l5, rz_share_szn),
@@ -285,7 +342,7 @@ project_week <- function(target_season, target_week, slate_players) {
       hl_pct    = pct(hl_xtd_pg),
       share_pct = pct(rz_share),
       composite = round(W_HL * hl_pct + W_SHARE * share_pct + W_ENV * env_pct + W_OPP * opp_pct, 1),
-      lambda    = xtd_pg * env_mult * opp_mult,
+      lambda    = xtd_pg * env_mult * opp_mult * dvp_mult,
       td_prob   = 1 - exp(-lambda),
       season = target_season, week = target_week
     ) |>
@@ -446,7 +503,8 @@ proj <- project_week(opt_season, opt_week, slate_players) |>
          hl_xtd_pg, rz_share, rz_share_l5, rz_share_szn, xtd_pg, tds_szn,
          implied_total, ppg_szn, rz_trips_pg_l5, rz_trips_pg_szn,
          opp_rz_td_rate, opp_rz_td_rate_raw, opp_rz_trips_allowed,
-         env_mult, opp_mult, lambda, gsis_id)
+         dvp_ratio, dvp_rank, dvp_tds_allowed, dvp_xtd_allowed,
+         env_mult, opp_mult, dvp_mult, lambda, gsis_id)
 
 dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
 out_path <- file.path(OUT_DIR, sprintf("season=%d_week=%d.csv", opt_season, opt_week))

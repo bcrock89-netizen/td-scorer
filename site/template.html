@@ -58,7 +58,7 @@ input[type=search] { flex: 1 1 180px; }
 label.chk { font-size: 14px; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
 
 .tablebox { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow-x: auto; box-shadow: var(--shadow); }
-table { border-collapse: collapse; width: 100%; min-width: 860px; font-variant-numeric: tabular-nums; }
+table { border-collapse: collapse; width: 100%; min-width: 940px; font-variant-numeric: tabular-nums; }
 th, td { padding: 9px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--border); }
 th:first-child, td:first-child { text-align: left; position: sticky; left: 0; background: var(--surface); z-index: 1; }
 thead th {
@@ -139,6 +139,7 @@ details.method strong { color: var(--text); }
     <p><strong>TD%</strong> is the model's probability the player scores at least one rushing or receiving touchdown (QBs: rushing only). It starts from <em>expected touchdowns per game</em>: every carry and target over the last 5 weeks (60%) and season-to-date (40%), each weighted by how often that kind of look scores league-wide (by yard line, and whether a target was thrown into the end zone). That is adjusted for this week's Vegas implied team total versus the team's own scoring so far, and for the opponent's red-zone TD rate allowed, then recalibrated against the previous season's actual results.</p>
     <p><strong>Backtest</strong> (2024 to 2026, 7,800 player-games, never calibrated on the season being tested): each tenth of predictions landed within about 3 points of the real scoring rate, except the lowest group (6% predicted vs 9% actual). That beats a flat base-rate guess by about 7% on Brier score. That's a real but modest edge; touchdowns are noisy.</p>
     <p><strong>Score</strong> (0 to 100) ranks players within the week: 35% high-leverage opportunities (inside-10 carries and targets, end-zone targets, weighted by TD value), 25% share of the team's red-zone opportunities, 25% implied team total, 15% opponent red-zone TD rate allowed. In the backtest, the top fifth by score scored 40% of the time and the bottom fifth 11%.</p>
+    <p><strong>Def vs Pos</strong> ranks this week's opponent against the player's position, 1st (toughest) to 32nd (most generous). It's the touchdowns the defense has allowed to that position this season divided by the touchdowns the carries and targets it allowed would normally produce, so a defense that just faced a lot of red-zone volume isn't flagged. Small samples are pulled toward league average. It's shown for context but <em>not</em> used in TD% or Score: in the 2024 to 2026 backtest, adding it didn't improve the probabilities at all. Once a player's own usage and the team total are known, the opposing defense barely moves the odds.</p>
     <p><strong>Book</strong> is the consensus anytime-TD price from The Odds API, updated Tuesday afternoon and Friday night. Most books only post the "Yes" side, so that probability still contains the book's margin; <strong>Edge</strong> (TD% minus book%) is therefore conservative. <strong>Fair</strong> is the model's TD% as American odds.</p>
     <p>Players ruled Out are removed; Questionable and Doubtful players are shown at a full workload, with a badge. A "No recent games" badge means the player hasn't played in the last 5 weeks (injury, inactive, or a lost role), so his TD% rests on earlier-season usage that may no longer apply; treat it skeptically. Games already played that week drop off. Rookies and players with fewer than 2 games this season aren't scored.</p>
   </details>
@@ -163,7 +164,8 @@ details.method strong { color: var(--text); }
     { k: "ezt", label: "EZ tgt/g", sortv: function (r) { return ezt(r); } },
     { k: "rz_share", label: "RZ share" },
     { k: "implied_total", label: "Team total" },
-    { k: "opp_rz_td_rate", label: "Opp RZ TD%" }
+    { k: "opp_rz_td_rate", label: "Opp RZ TD%" },
+    { k: "dvp_rank", label: "Def vs Pos", sortv: function (r) { return num(r.dvp_ratio); } }
   ];
 
   function $(id) { return document.getElementById(id); }
@@ -178,6 +180,15 @@ details.method strong { color: var(--text); }
   function i10(r) {
     return recent(r) ? (num(r.i10_carries_pg_l5) || 0) + (num(r.i10_targets_pg_l5) || 0)
                      : (num(r.i10_carries_pg_szn) || 0) + (num(r.i10_targets_pg_szn) || 0);
+  }
+  // Defense vs position: 1 = toughest on this position, 32 = most generous.
+  function ord(n) { var s = ["th", "st", "nd", "rd"], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); }
+  function dvpCell(r) {
+    var k = num(r.dvp_rank);
+    if (k === null) return el("td", "dim", "–");
+    var td = el("td", k >= 25 ? "pos" : k <= 8 ? "neg" : null, ord(k));
+    td.title = "Opponent ranks " + ord(k) + " of 32 vs " + r.position + "s (32nd = gives up the most TDs relative to the looks allowed)";
+    return td;
   }
   function ezt(r) { return recent(r) ? num(r.ez_targets_pg_l5) : num(r.ez_targets_pg_szn); }
 
@@ -257,6 +268,7 @@ details.method strong { color: var(--text); }
       kv("Matchup", (r.home ? "vs " : "@ ") + r.opponent),
       kv("Kickoff", (r.gameday || "") + " " + (r.gametime || "")),
       kv("Team RZ trips / g (L5)", fx(r.rz_trips_pg_l5, 1)),
+      kv("TDs allowed to " + r.position + "s", num(r.dvp_tds_allowed) === null ? "–" : fx(r.dvp_tds_allowed, 0) + " (" + fx(r.dvp_xtd_allowed, 1) + " expected)"),
       kv("Book", r.book_price != null ? amer(r.book_price) + " · " + pct(r.book_prob, 1) + " · " + (r.book_n || 0) + " books" + (r.book_devigged ? "" : " · incl. margin") : "no line")
     ]));
     td.appendChild(g); tr.appendChild(td); return tr;
@@ -298,6 +310,7 @@ details.method strong { color: var(--text); }
       tr.appendChild(el("td", null, pct(r.rz_share)));
       tr.appendChild(el("td", null, fx(r.implied_total, 1)));
       tr.appendChild(el("td", null, pct(r.opp_rz_td_rate)));
+      tr.appendChild(dvpCell(r));
       function toggle() { state.open = state.open === id ? null : id; renderBody(); }
       tr.addEventListener("click", toggle);
       tr.addEventListener("keydown", function (ev) { if (ev.key === "Enter") toggle(); });
