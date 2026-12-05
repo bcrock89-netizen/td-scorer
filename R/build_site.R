@@ -20,7 +20,8 @@ keep_cols <- c("player", "position", "team", "opponent", "home", "gameday", "gam
                "i5_carries_pg_l5", "i10_carries_pg_l5", "i10_targets_pg_l5", "ez_targets_pg_l5",
                "i5_carries_pg_szn", "i10_carries_pg_szn", "i10_targets_pg_szn", "ez_targets_pg_szn",
                "rz_share", "rz_share_l5", "rz_share_szn", "tds_szn", "implied_total",
-               "rz_trips_pg_l5", "opp_rz_td_rate")
+               "rz_trips_pg_l5", "opp_rz_td_rate", "dvp_ratio", "dvp_rank",
+               "dvp_tds_allowed", "dvp_xtd_allowed")
 
 weeks <- lapply(files, function(f) {
   d <- read.csv(f, stringsAsFactors = FALSE)

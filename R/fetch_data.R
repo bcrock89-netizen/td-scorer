@@ -34,6 +34,8 @@ write_parquet(nflreadr::load_schedules(seasons), file.path(RAW_DIR, "schedules",
 log_msg("Rosters (", current, ") + player ID crosswalk")
 write_parquet(nflreadr::load_rosters(current), file.path(RAW_DIR, "rosters", "rosters.parquet"))
 write_parquet(nflreadr::load_ff_playerids(), file.path(RAW_DIR, "rosters", "player_ids_crosswalk.parquet"))
+# Every player's position, so past seasons' plays can be tagged for defense-vs-position
+write_parquet(nflreadr::load_players(), file.path(RAW_DIR, "rosters", "players.parquet"))
 
 log_msg("Injury reports (", current, ")")
 inj <- tryCatch(nflreadr::load_injuries(current), error = function(e) NULL)
