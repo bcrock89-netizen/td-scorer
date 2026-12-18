@@ -78,6 +78,9 @@ tbody tr.row:hover td { background: var(--surface-2); }
 .pos { color: var(--pos); font-weight: 600; }
 .neg { color: var(--neg); }
 .dim { color: var(--muted); }
+.flag { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 5px; white-space: nowrap; }
+.flag.soft { color: var(--pos); background: color-mix(in srgb, var(--pos) 14%, transparent); }
+.flag.tough { color: var(--neg); background: color-mix(in srgb, var(--neg) 14%, transparent); }
 .score { display: inline-flex; align-items: center; gap: 8px; }
 .score .track { width: 56px; height: 6px; border-radius: 3px; background: var(--bar-bg); overflow: hidden; }
 .score .fill { height: 100%; background: var(--bar); }
@@ -121,6 +124,7 @@ details.method strong { color: var(--text); }
     <select id="team" aria-label="Team"><option value="">All teams</option></select>
     <input type="search" id="q" placeholder="Search player" aria-label="Search player">
     <label class="chk"><input type="checkbox" id="linesonly"> With a line</label>
+    <label class="chk"><input type="checkbox" id="mismonly"> Mismatches only</label>
   </div>
 
   <div class="tablebox">
@@ -140,6 +144,7 @@ details.method strong { color: var(--text); }
     <p><strong>Backtest</strong> (2024 to 2026, 7,800 player-games, never calibrated on the season being tested): each tenth of predictions landed within about 3 points of the real scoring rate, except the lowest group (6% predicted vs 9% actual). That beats a flat base-rate guess by about 7% on Brier score. That's a real but modest edge; touchdowns are noisy.</p>
     <p><strong>Score</strong> (0 to 100) ranks players within the week: 35% high-leverage opportunities (inside-10 carries and targets, end-zone targets, weighted by TD value), 25% share of the team's red-zone opportunities, 25% implied team total, 15% opponent red-zone TD rate allowed. In the backtest, the top fifth by score scored 40% of the time and the bottom fifth 11%.</p>
     <p><strong>Def vs Pos</strong> ranks this week's opponent against the player's position, 1st (toughest) to 32nd (most generous). It's the touchdowns the defense has allowed to that position this season divided by the touchdowns the carries and targets it allowed would normally produce, so a defense that just faced a lot of red-zone volume isn't flagged. Small samples are pulled toward league average. It's shown for context but <em>not</em> used in TD% or Score: in the 2024 to 2026 backtest, adding it didn't improve the probabilities at all. Once a player's own usage and the team total are known, the opposing defense barely moves the odds.</p>
+    <p><strong>Opp RZ</strong> ranks this week's opponent by the share of red-zone trips it lets turn into touchdowns, 1st (toughest) to 32nd (most generous), across all positions. <strong>Flag</strong> marks matchups where Def vs Pos is at least 12 spots away from Opp RZ: <em>Softer</em> means the defense gives up more to this position than its overall red-zone number suggests, <em>Tougher</em> means less. Like Def vs Pos, the flag is for context only and doesn't change TD% or Score.</p>
     <p><strong>Book</strong> is the consensus anytime-TD price from The Odds API, updated Tuesday afternoon and Friday night. Most books only post the "Yes" side, so that probability still contains the book's margin; <strong>Edge</strong> (TD% minus book%) is therefore conservative. <strong>Fair</strong> is the model's TD% as American odds.</p>
     <p>Players ruled Out are removed; Questionable and Doubtful players are shown at a full workload, with a badge. A "No recent games" badge means the player hasn't played in the last 5 weeks (injury, inactive, or a lost role), so his TD% rests on earlier-season usage that may no longer apply; treat it skeptically. Games already played that week drop off. Rookies and players with fewer than 2 games this season aren't scored.</p>
   </details>
@@ -151,7 +156,10 @@ details.method strong { color: var(--text); }
   "use strict";
   var DATA = JSON.parse(document.getElementById("tddata").textContent);
   var keys = Object.keys(DATA);
-  var state = { week: keys[0], pos: "ALL", team: "", q: "", lines: false, sort: "td_prob", dir: -1, open: null };
+  var state = { week: keys[0], pos: "ALL", team: "", q: "", lines: false, mism: false, sort: "td_prob", dir: -1, open: null };
+  // A matchup is flagged when the opponent's rank vs this position is at least
+  // MISMATCH_GAP spots away from its overall red-zone TD rate rank.
+  var MISMATCH_GAP = 12;
 
   var COLS = [
     { k: "player", label: "Player", sortv: function (r) { return r.player; } },
@@ -164,8 +172,9 @@ details.method strong { color: var(--text); }
     { k: "ezt", label: "EZ tgt/g", sortv: function (r) { return ezt(r); } },
     { k: "rz_share", label: "RZ share" },
     { k: "implied_total", label: "Team total" },
-    { k: "opp_rz_td_rate", label: "Opp RZ TD%" },
-    { k: "dvp_rank", label: "Def vs Pos", sortv: function (r) { return num(r.dvp_ratio); } }
+    { k: "opp_rz_rank", label: "Opp RZ", sortv: function (r) { return num(r.opp_rz_td_rate); } },
+    { k: "dvp_rank", label: "Def vs Pos", sortv: function (r) { return num(r.dvp_ratio); } },
+    { k: "flag", label: "Flag", sortv: function (r) { var g = gap(r); return g === null ? null : Math.abs(g) >= MISMATCH_GAP ? g : 0; } }
   ];
 
   function $(id) { return document.getElementById(id); }
@@ -189,6 +198,47 @@ details.method strong { color: var(--text); }
     var td = el("td", k >= 25 ? "pos" : k <= 8 ? "neg" : null, ord(k));
     td.title = "Opponent ranks " + ord(k) + " of 32 vs " + r.position + "s (32nd = gives up the most TDs relative to the looks allowed)";
     return td;
+  }
+  // Opponent red-zone TD rate rank within the week, 1 = toughest, 32 = most
+  // generous (same direction as Def vs Pos), plus each opponent's Def vs Pos
+  // rank at every position, for the detail row. Built per week on first use.
+  var RZ = {};
+  function rzInfo(wk) {
+    if (RZ[wk]) return RZ[wk];
+    var rate = {}, byPos = {};
+    DATA[wk].rows.forEach(function (r) {
+      var v = num(r.opp_rz_td_rate);
+      if (v !== null) rate[r.opponent] = v;
+      var k = num(r.dvp_rank);
+      if (k !== null) { (byPos[r.opponent] = byPos[r.opponent] || {})[r.position] = k; }
+    });
+    var teams = Object.keys(rate), rank = {};
+    teams.forEach(function (t) { rank[t] = 1 + teams.filter(function (u) { return rate[u] < rate[t]; }).length; });
+    return (RZ[wk] = { rank: rank, byPos: byPos, n: teams.length });
+  }
+  function rzRank(r) { var k = rzInfo(state.week).rank[r.opponent]; return k === undefined ? null : k; }
+  // Positive gap = softer vs this position than the red-zone rank suggests.
+  function gap(r) { var a = rzRank(r), b = num(r.dvp_rank); return a === null || b === null ? null : b - a; }
+  function isMismatch(r) { var g = gap(r); return g !== null && Math.abs(g) >= MISMATCH_GAP; }
+  function rzCell(r) {
+    var k = rzRank(r);
+    if (k === null) return el("td", "dim", "–");
+    var td = el("td", k >= 25 ? "pos" : k <= 8 ? "neg" : null, ord(k));
+    td.title = r.opponent + " allows a TD on " + pct(r.opp_rz_td_rate) + " of red-zone trips (" + ord(k) + " of " + rzInfo(state.week).n + ", 32nd = most generous)";
+    return td;
+  }
+  function flagCell(r) {
+    var td = el("td");
+    if (!isMismatch(r)) return td;
+    var g = gap(r), soft = g > 0;
+    var f = el("span", "flag " + (soft ? "soft" : "tough"), (soft ? "Softer" : "Tougher") + " vs " + r.position);
+    f.title = r.opponent + " is " + ord(rzRank(r)) + " in red-zone TD rate but " + ord(num(r.dvp_rank)) + " vs " + r.position + "s";
+    td.appendChild(f); return td;
+  }
+  function mismatchNote(r) {
+    var p = rzInfo(state.week).byPos[r.opponent] || {};
+    var parts = ["QB", "RB", "WR", "TE"].map(function (x) { return x + " " + (p[x] ? ord(p[x]) : "–"); });
+    return ord(rzRank(r) || 0) + " in RZ TD rate · " + parts.join(" · ");
   }
   function ezt(r) { return recent(r) ? num(r.ez_targets_pg_l5) : num(r.ez_targets_pg_szn); }
 
@@ -268,6 +318,8 @@ details.method strong { color: var(--text); }
       kv("Matchup", (r.home ? "vs " : "@ ") + r.opponent),
       kv("Kickoff", (r.gameday || "") + " " + (r.gametime || "")),
       kv("Team RZ trips / g (L5)", fx(r.rz_trips_pg_l5, 1)),
+      kv("Opp RZ TD% allowed", pct(r.opp_rz_td_rate)),
+      kv(r.opponent + " defense", rzRank(r) === null ? "–" : mismatchNote(r)),
       kv("TDs allowed to " + r.position + "s", num(r.dvp_tds_allowed) === null ? "–" : fx(r.dvp_tds_allowed, 0) + " (" + fx(r.dvp_xtd_allowed, 1) + " expected)"),
       kv("Book", r.book_price != null ? amer(r.book_price) + " · " + pct(r.book_prob, 1) + " · " + (r.book_n || 0) + " books" + (r.book_devigged ? "" : " · incl. margin") : "no line")
     ]));
@@ -279,6 +331,7 @@ details.method strong { color: var(--text); }
       if (state.pos !== "ALL" && r.position !== state.pos) return false;
       if (state.team && r.team !== state.team) return false;
       if (state.lines && num(r.book_prob) === null) return false;
+      if (state.mism && !isMismatch(r)) return false;
       if (state.q && r.player.toLowerCase().indexOf(state.q) < 0) return false;
       return true;
     });
@@ -309,8 +362,9 @@ details.method strong { color: var(--text); }
       tr.appendChild(el("td", null, fx(ezt(r), 1)));
       tr.appendChild(el("td", null, pct(r.rz_share)));
       tr.appendChild(el("td", null, fx(r.implied_total, 1)));
-      tr.appendChild(el("td", null, pct(r.opp_rz_td_rate)));
+      tr.appendChild(rzCell(r));
       tr.appendChild(dvpCell(r));
+      tr.appendChild(flagCell(r));
       function toggle() { state.open = state.open === id ? null : id; renderBody(); }
       tr.addEventListener("click", toggle);
       tr.addEventListener("keydown", function (ev) { if (ev.key === "Enter") toggle(); });
@@ -324,6 +378,7 @@ details.method strong { color: var(--text); }
   $("team").addEventListener("change", function () { state.team = this.value; renderBody(); });
   $("q").addEventListener("input", function () { state.q = this.value.trim().toLowerCase(); renderBody(); });
   $("linesonly").addEventListener("change", function () { state.lines = this.checked; renderBody(); });
+  $("mismonly").addEventListener("change", function () { state.mism = this.checked; renderBody(); });
   Array.prototype.forEach.call(document.querySelectorAll("#posseg button"), function (b) {
     b.addEventListener("click", function () {
       state.pos = b.getAttribute("data-pos");
